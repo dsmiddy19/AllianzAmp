@@ -1,178 +1,226 @@
 #!/usr/bin/env python3
-"""
-Allianz Amphitheater @ Riverfront — Subscribable Calendar Generator
-Scrapes https://www.allianzamphitheater.com/shows/calendar/YYYY-MM
-and outputs allianz_shows.ics for hosting as a subscribable Google Calendar.
-
-Requires: pip install playwright icalendar python-dateutil pytz
-          python -m playwright install chromium
-
-Usage:
-    python allianz_calendar.py               # scrapes current + next 11 months
-    python allianz_calendar.py --months 6    # scrapes current + next 5 months
-    python allianz_calendar.py --output /path/to/allianz_shows.ics
-"""
-
+"""Generate the venue's subscribable iCalendar feed from its rendered shows pages."""
+import argparse
+import os
 import re
 import sys
-import time
-import argparse
-from datetime import datetime, date, timedelta
-from dateutil.relativedelta import relativedelta
-from bs4 import BeautifulSoup
-from icalendar import Calendar, Event
-from uuid import uuid5, NAMESPACE_URL
-import pytz
+import tempfile
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+from uuid import NAMESPACE_URL, uuid5
+from zoneinfo import ZoneInfo
 
-from playwright.sync_api import sync_playwright
-
-BASE_URL = "https://www.allianzamphitheater.com/shows/calendar/{}"
+SHOWS_URL = "https://www.allianzamphitheater.com/shows"
 VENUE_NAME = "Allianz Amphitheater at Riverfront"
 VENUE_ADDRESS = "350 Tredegar Street, Richmond, VA 23219"
-TIMEZONE = pytz.timezone("America/New_York")
+ET = ZoneInfo("America/New_York")
+DATE_IN_URL = re.compile(r"richmond-virginia-(\d{2})-(\d{2})-(\d{4})", re.I)
+EVENT_IN_URL = re.compile(r"/event/([a-z0-9]+)(?:/|$)", re.I)
+TIME_PATTERN = re.compile(r"@\s*(\d{1,2}:\d{2})\s*([AP]M)\b", re.I)
+LIST_SELECTOR = 'a.chakra-linkbox__overlay[href]'
+CALENDAR_SELECTOR = 'a[title][href]'
 
-TIME_PATTERN = re.compile(r"@\s*(\d{1,2}:\d{2}(?:AM|PM))", re.IGNORECASE)
-DATE_IN_URL = re.compile(
-    r"richmond-virginia-(\d{2})-(\d{2})-(\d{4})"
-)
+@dataclass(frozen=True)
+class Listing:
+    event_id: str
+    name: str
+    day: date
+    url: str
 
+@dataclass(frozen=True)
+class Show:
+    listing: Listing
+    start: datetime
 
-def parse_time(time_str: str) -> tuple[int, int]:
-    dt = datetime.strptime(time_str.strip().upper(), "%I:%M%p")
-    return dt.hour, dt.minute
+def parse_ticket_link(href):
+    """Accept only actual local Ticketmaster events, not season-ticket promotions."""
+    url = urlsplit(href)
+    if url.scheme != "https" or url.hostname not in {"www.ticketmaster.com", "ticketmaster.com"}:
+        return None
+    event = EVENT_IN_URL.search(url.path)
+    day = DATE_IN_URL.search(url.path)
+    if not event or not day:
+        raise ValueError(f"Unrecognized Ticketmaster event URL: {href}")
+    month, day_of_month, year = map(int, day.groups())
+    return event.group(1).upper(), date(year, month, day_of_month), urlunsplit(
+        (url.scheme, url.netloc, url.path, "", "")
+    )
 
+def months_ahead(today, count):
+    return {(today.year + (today.month - 1 + i) // 12, (today.month - 1 + i) % 12 + 1)
+            for i in range(count)}
 
-def scrape_month(page, year: int, month: int) -> list[dict]:
-    url = BASE_URL.format(f"{year}-{month:02d}")
-    print(f"\nScraping {datetime(year, month, 1).strftime('%B %Y')}... ({url})")
+def parse_list(rows, today, months):
+    result = {}
+    for row in rows:
+        name = row["text"].strip()
+        if not name or "waitlist" in name.lower() or "season tickets" in name.lower():
+            continue
+        parsed = parse_ticket_link(row["href"])
+        if parsed is None:
+            # A new ticketing format should not silently remove a show.
+            raise ValueError(f"Unrecognized show link: {name}: {row['href']}")
+        event_id, day, url = parsed
+        if day >= today and (day.year, day.month) in months:
+            item = Listing(event_id, name, day, url)
+            if event_id in result and result[event_id] != item:
+                raise ValueError(f"Conflicting listings for {event_id}")
+            result[event_id] = item
+    if not result:
+        raise ValueError("No upcoming concerts found; refusing to replace the published calendar")
+    return result
 
-    try:
-        page.goto(url, wait_until="networkidle", timeout=30000)
-        time.sleep(1)  # let any JS hydration settle
-        html = page.content()
-    except Exception as e:
-        print(f"  WARNING: Could not load {url}: {e}", file=sys.stderr)
-        return []
+def parse_calendar(rows, expected):
+    found = {}
+    for row in rows:
+        url = urlsplit(row["href"])
+        event = EVENT_IN_URL.search(url.path)
+        if not event or event.group(1).upper() not in expected:
+            continue
+        event_id = event.group(1).upper()
+        item = expected[event_id]
+        parsed = parse_ticket_link(row["href"])
+        if not parsed or parsed[1] != item.day:
+            raise ValueError(f"Calendar date mismatch for {item.name}")
+        match = TIME_PATTERN.search(row["title"] or "")
+        if not match:
+            raise ValueError(f"Missing start time for {item.name}")
+        clock = datetime.strptime("".join(match.groups()).upper(), "%I:%M%p").time()
+        show = Show(item, datetime.combine(item.day, clock, ET))
+        if event_id in found and found[event_id] != show:
+            raise ValueError(f"Conflicting times for {item.name}")
+        found[event_id] = show
+    if set(found) != set(expected):
+        raise ValueError(f"Calendar did not contain all listed events; missing {sorted(set(expected)-set(found))}")
+    return list(found.values())
 
-    soup = BeautifulSoup(html, "html.parser")
+def navigate(page, url):
+    response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    if response is None or not response.ok:
+        raise RuntimeError(f"Could not load {url}: {response.status if response else 'no response'}")
+
+def anchor_rows(page, selector):
+    return page.locator(selector).evaluate_all("""links => links.map(a => ({
+        href: a.href, text: a.textContent.trim(), title: a.getAttribute('title')
+    }))""")
+
+def scrape(page, today, months):
+    navigate(page, SHOWS_URL)
+    # The list initially displays Loading...; wait for actual hydrated event cards.
+    page.locator(LIST_SELECTOR).first.wait_for(state="attached", timeout=45000)
+    page.get_by_text("Loading...", exact=True).wait_for(state="hidden", timeout=45000)
+    listings = parse_list(anchor_rows(page, LIST_SELECTOR), today, months)
+    print(f"Discovered {len(listings)} upcoming concerts", flush=True)
+    grouped = {}
+    for item in listings.values():
+        grouped.setdefault((item.day.year, item.day.month), {})[item.event_id] = item
     shows = []
+    for (year, month), expected in sorted(grouped.items()):
+        url = f"{SHOWS_URL}/calendar/{year}-{month:02d}"
+        navigate(page, url)
+        # The calendar grid itself is server-rendered before the event data arrives.
+        # Wait for each independently discovered event and its start time.
+        page.wait_for_function(r"""ids => ids.every(id =>
+            [...document.querySelectorAll('a[title][href]')].some(a =>
+                a.href.toUpperCase().includes('/EVENT/' + id) &&
+                /@\\s*\\d{1,2}:\\d{2}\\s*[AP]M\\b/i.test(a.title)
+            ))""", arg=list(expected), timeout=45000)
+        batch = parse_calendar(anchor_rows(page, CALENDAR_SELECTOR), expected)
+        shows.extend(batch)
+        print(f"{year}-{month:02d}: {len(batch)} verified concerts", flush=True)
+    if len(shows) != len(listings):
+        raise RuntimeError("Show list and monthly calendars disagree")
+    return sorted(shows, key=lambda s: (s.start, s.listing.event_id))
 
-    for link in soup.find_all("a", title=True):
-        title = link.get("title", "")
-        m = TIME_PATTERN.search(title)
-        if not m:
-            continue
+def ics_escape(value):
+    return value.replace("\\", "\\\\").replace("\r\n", "\n").replace("\r", "\n").replace(
+        "\n", "\\n").replace(";", "\\;").replace(",", "\\,")
 
-        show_name = link.get_text(strip=True) or title.split("@")[0].strip()
-        time_str = m.group(1)
-        ticket_url = link.get("href", "")
+def fold(line):
+    """RFC 5545 folds at 75 UTF-8 octets, never splitting a code point."""
+    out, chunk, size = [], "", 0
+    for char in line:
+        n = len(char.encode("utf-8"))
+        if size + n > 75:
+            out.append(chunk)
+            chunk, size = " ", 1
+        chunk += char
+        size += n
+    out.append(chunk)
+    return "\r\n".join(out)
 
-        date_match = DATE_IN_URL.search(ticket_url)
-        if not date_match:
-            print(f"  WARNING: No date in URL for '{show_name}' — skipping", file=sys.stderr)
-            continue
+def utc_stamp(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
-        ev_month, ev_day, ev_year = (
-            int(date_match.group(1)),
-            int(date_match.group(2)),
-            int(date_match.group(3)),
-        )
+def build_calendar(shows, now=None):
+    if not shows:
+        raise ValueError("Refusing to generate an empty calendar")
+    now = now or datetime.now(timezone.utc)
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        f"PRODID:-//{VENUE_NAME} Show Calendar//EN",
+        "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+        f"X-WR-CALDESC:{ics_escape('Concert schedule for ' + VENUE_NAME + ', Richmond VA')}",
+        f"X-WR-CALNAME:{VENUE_NAME} Shows",
+        "REFRESH-INTERVAL;VALUE=DURATION:P1D", "X-WR-TIMEZONE:America/New_York",
+    ]
+    for show in sorted(shows, key=lambda s: (s.start, s.listing.event_id)):
+        item = show.listing
+        # Preserve the prior feed's deterministic event UID convention.
+        uid = uuid5(NAMESPACE_URL, f"{item.name}-{show.start.isoformat()}")
+        lines += [
+            "BEGIN:VEVENT", f"UID:{uid}", f"DTSTAMP:{utc_stamp(now)}",
+            f"DTSTART:{utc_stamp(show.start)}",
+            f"DTEND:{utc_stamp(show.start + timedelta(hours=3))}",
+            f"SUMMARY:{ics_escape(item.name)}",
+            f"LOCATION:{ics_escape(VENUE_NAME + ', ' + VENUE_ADDRESS)}",
+            f"URL:{item.url}",
+            "DESCRIPTION:" + ics_escape(f"Tickets: {item.url}\n\n{VENUE_NAME}\n{VENUE_ADDRESS}"),
+            "END:VEVENT"
+        ]
+    lines.append("END:VCALENDAR")
+    return ("\r\n".join(map(fold, lines)) + "\r\n").encode("utf-8")
 
-        hour, minute = parse_time(time_str)
-        start_dt = TIMEZONE.localize(datetime(ev_year, ev_month, ev_day, hour, minute))
-        end_dt = start_dt + timedelta(hours=3)
-
-        shows.append({
-            "name": show_name,
-            "start": start_dt,
-            "end": end_dt,
-            "url": ticket_url,
-            "uid_seed": f"{show_name}-{start_dt.isoformat()}",
-        })
-        print(f"  ✓ {ev_year}-{ev_month:02d}-{ev_day:02d}  {show_name}")
-
-    return shows
-
-
-def build_calendar(shows: list[dict]) -> Calendar:
-    cal = Calendar()
-    cal.add("prodid", f"-//{VENUE_NAME} Show Calendar//EN")
-    cal.add("version", "2.0")
-    cal.add("calscale", "GREGORIAN")
-    cal.add("method", "PUBLISH")
-    cal.add("x-wr-calname", f"{VENUE_NAME} Shows")
-    cal.add("x-wr-caldesc", f"Concert schedule for {VENUE_NAME}, Richmond VA")
-    cal.add("x-wr-timezone", "America/New_York")
-    cal.add("refresh-interval;value=duration", "P1D")
-
-    seen_uids = set()
-    for show in shows:
-        uid = str(uuid5(NAMESPACE_URL, show["uid_seed"]))
-        if uid in seen_uids:
-            continue
-        seen_uids.add(uid)
-
-        ev = Event()
-        ev.add("summary", show["name"])
-        ev.add("dtstart", show["start"])
-        ev.add("dtend", show["end"])
-        ev.add("location", f"{VENUE_NAME}, {VENUE_ADDRESS}")
-        ev.add("url", show["url"])
-        ev.add("description", f"Tickets: {show['url']}\n\n{VENUE_NAME}\n{VENUE_ADDRESS}")
-        ev.add("uid", uid)
-        ev.add("dtstamp", datetime.now(pytz.utc))
-        cal.add_component(ev)
-
-    return cal
-
+def publish(shows, output):
+    """Only replace the feed after every expected show was verified."""
+    data = build_calendar(shows)
+    path = Path(output)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            temp_path = Path(f.name)
+            f.write(data)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 def main():
+    from playwright.sync_api import sync_playwright
     parser = argparse.ArgumentParser(description="Generate Allianz Amphitheater .ics")
-    parser.add_argument("--months", type=int, default=12,
-                        help="Months to scrape ahead (default: 12)")
-    parser.add_argument("--output", default="allianz_shows.ics",
-                        help="Output .ics file path (default: allianz_shows.ics)")
+    parser.add_argument("--months", type=int, default=12)
+    parser.add_argument("--output", default="allianz_shows.ics")
     args = parser.parse_args()
-
-    today = date.today()
-    all_shows = []
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/125.0.0.0 Safari/537.36"
-            ),
-            locale="en-US",
-        )
-        page = context.new_page()
-
-        for i in range(args.months):
-            target = today + relativedelta(months=i)
-            shows = scrape_month(page, target.year, target.month)
-            all_shows.extend(shows)
-            if i < args.months - 1:
-                time.sleep(1)  # be polite
-
-        browser.close()
-
-    # Deduplicate and sort
-    seen = set()
-    unique_shows = []
-    for s in all_shows:
-        if s["uid_seed"] not in seen:
-            seen.add(s["uid_seed"])
-            unique_shows.append(s)
-    unique_shows.sort(key=lambda s: s["start"])
-
-    cal = build_calendar(unique_shows)
-    with open(args.output, "wb") as f:
-        f.write(cal.to_ical())
-
-    print(f"\n✅ Wrote {len(unique_shows)} events to '{args.output}'")
-
+    if args.months < 1:
+        parser.error("--months must be positive")
+    today = datetime.now(ET).date()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(locale="en-US")
+            try:
+                shows = scrape(page, today, months_ahead(today, args.months))
+            finally:
+                browser.close()
+        publish(shows, args.output)
+    except Exception as exc:
+        print(f"ERROR: {exc}; previous calendar preserved", file=sys.stderr)
+        return 1
+    print(f"Published {len(shows)} verified events to {args.output}", flush=True)
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
