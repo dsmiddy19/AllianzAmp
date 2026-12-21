@@ -2,7 +2,7 @@ name: Update Allianz Show Calendar
 
 on:
   schedule:
-    - cron: "0 9 * * *" # 4am EST / 5am EDT
+    - cron: "13 9 * * *" # 4:13am EST / 5:13am EDT; avoid the top-of-hour queue
   workflow_dispatch:
   push:
     branches: [main]
