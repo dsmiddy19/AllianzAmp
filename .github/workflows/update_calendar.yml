@@ -2,37 +2,59 @@ name: Update Allianz Show Calendar
 
 on:
   schedule:
-    - cron: "0 9 * * *"   # Daily at 9am UTC (5am ET)
-  workflow_dispatch:        # Also allows manual runs from GitHub UI
+    - cron: "0 9 * * *" # 4am EST / 5am EDT
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - allianz_calendar.py
+      - test_allianz_calendar.py
+      - .github/workflows/update_calendar.yml
 
 permissions:
-  contents: write           # needed to push the updated .ics
+  contents: write
+
+concurrency:
+  group: allianz-calendar
+  cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-
-      - name: Install dependencies
+      - name: Test parser and calendar publishing
+        run: python -m unittest -v
+      - name: Install browser
         run: |
-          pip install playwright icalendar python-dateutil pytz beautifulsoup4
+          pip install playwright
           python -m playwright install chromium --with-deps
-
       - name: Run scraper
+        id: scrape
         run: python allianz_calendar.py --months 12 --output allianz_shows.ics
-
-      - name: Commit and push updated .ics
+      - name: Publish verified feed and record workflow heartbeat
+        if: ${{ always() && (steps.scrape.outcome == 'success' || steps.scrape.outcome == 'failure') }}
+        env:
+          SCRAPE_OUTCOME: ${{ steps.scrape.outcome }}
         run: |
-          git config user.name  "github-actions[bot]"
+          python - <<'PY'
+          import datetime, json, os
+          from pathlib import Path
+          p = Path("calendar_status.json")
+          status = json.loads(p.read_text()) if p.exists() else {}
+          now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          status.update(last_attempt=now, outcome=os.environ["SCRAPE_OUTCOME"])
+          if status["outcome"] == "success":
+              status["last_success"] = now
+          p.write_text(json.dumps(status, indent=2) + "\n")
+          PY
+          git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add allianz_shows.ics
-          git diff --cached --quiet || git commit -m "chore: update show calendar $(date -u +%Y-%m-%d)"
+          git add calendar_status.json
+          if [ "$SCRAPE_OUTCOME" = "success" ]; then git add allianz_shows.ics; fi
+          git diff --cached --quiet || git commit -m "chore: record calendar refresh"
           git push
